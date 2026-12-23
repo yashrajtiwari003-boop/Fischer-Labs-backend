@@ -1,16 +1,21 @@
 import os
 from typing import Optional
 from dotenv import load_dotenv
+from email_validator import EmailNotValidError, validate_email
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, EmailStr
-from supabase import create_client, Client
+from pydantic import BaseModel, EmailStr, field_validator
+from supabase import Client, create_client
 
 load_dotenv()
 
 app = FastAPI(title="Fischer Labs Backend API", version="1.0.0")
 
-ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*").split(",")
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", "*").split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
@@ -26,15 +31,88 @@ supabase: Optional[Client] = (
     create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
 )
 
+DISPOSABLE_DOMAINS = {
+    "tempmail.com",
+    "temp-mail.org",
+    "mailinator.com",
+    "guerrillamail.com",
+    "10minutemail.com",
+    "yopmail.com",
+    "sharklasers.com",
+    "trashmail.com",
+    "getnada.com",
+    "dispostable.com",
+}
+
+
+def clean_and_validate_email(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Email must be a text string.")
+
+    cleaned = value.strip().lower()
+    if not cleaned:
+        raise ValueError("Email cannot be blank.")
+
+    try:
+        info = validate_email(cleaned, check_deliverability=True, timeout=5)
+        cleaned = info.normalized.lower()
+    except EmailNotValidError:
+        raise ValueError("Please enter a valid, active email address.")
+
+    domain = cleaned.split("@")[-1]
+    if domain in DISPOSABLE_DOMAINS:
+        raise ValueError("Temporary or disposable email addresses are not allowed.")
+
+    return cleaned
+
 
 class WaitlistUser(BaseModel):
     email: EmailStr
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def validate_waitlist_email(cls, value: str) -> str:
+        return clean_and_validate_email(value)
 
 
 class ContactMessage(BaseModel):
     name: str
     email: EmailStr
     message: str
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Name must be a text string.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Name cannot be blank.")
+        if len(cleaned) > 100:
+            raise ValueError("Name cannot exceed 100 characters.")
+        return cleaned
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def validate_contact_email(cls, value: str) -> str:
+        return clean_and_validate_email(value)
+
+    @field_validator("message", mode="before")
+    @classmethod
+    def validate_message(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Message must be a text string.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Message cannot be blank.")
+        word_count = len(cleaned.split())
+        if word_count > 500:
+            raise ValueError(
+                f"Message cannot exceed 500 words (currently {word_count} words)."
+            )
+        if len(cleaned) > 5000:
+            raise ValueError("Message is too long (maximum 5,000 characters).")
+        return cleaned
 
 
 @app.get("/")
@@ -81,13 +159,13 @@ def submit_contact(data: ContactMessage):
         raise HTTPException(status_code=503, detail="Database not configured yet.")
     try:
         supabase.table("contacts").insert({
-            "name": data.name.strip(),
+            "name": data.name,
             "email": data.email,
-            "message": data.message.strip(),
+            "message": data.message,
         }).execute()
         return {
             "success": True,
-            "message": f"Thank you {data.name.strip()}, our team has received your message.",
+            "message": f"Thank you {data.name}, our team has received your message.",
         }
     except Exception:
         raise HTTPException(
@@ -103,9 +181,14 @@ def verify_certificate(cert_id: str):
         "status": "coming_soon",
         "message": "QR certificate verification goes live with CamScore v1.0.",
     }
+
+
 @app.get("/api/keep-alive")
 def keep_database_awake():
     if not supabase:
         raise HTTPException(status_code=503, detail="Database not configured.")
-    supabase.table("waitlist").select("id").limit(1).execute()
-    return {"status": "awake"}
+    try:
+        supabase.table("waitlist").select("id").limit(1).execute()
+        return {"status": "awake"}
+    except Exception:
+        raise HTTPException(status_code=500, detail="Database ping failed.")
