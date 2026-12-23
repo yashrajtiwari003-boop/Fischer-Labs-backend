@@ -103,3 +103,9 @@ def verify_certificate(cert_id: str):
         "status": "coming_soon",
         "message": "QR certificate verification goes live with CamScore v1.0.",
     }
+@app.get("/api/keep-alive")
+def keep_database_awake():
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Database not configured.")
+    supabase.table("waitlist").select("id").limit(1).execute()
+    return {"status": "awake"}
