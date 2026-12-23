@@ -1,0 +1,12 @@
+name: Keep Supabase Awake
+on:
+  schedule:
+    - cron: "0 0 */3 * *" # Runs once every 3 days
+  workflow_dispatch: # Lets us test it manually with one click
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping backend database endpoint
+        run: curl --max-time 90 -fsS https://fischer-labs-backend.onrender.com/api/keep-alive
