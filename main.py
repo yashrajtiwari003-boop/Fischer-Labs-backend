@@ -1,13 +1,22 @@
+import logging
 import os
 from typing import Optional
 from dotenv import load_dotenv
 from email_validator import EmailNotValidError, validate_email
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, field_validator
 from supabase import Client, create_client
 
+from mailer import (
+    get_active_provider,
+    send_admin_contact_alert,
+    send_contact_confirmation_email,
+    send_waitlist_welcome_email,
+)
+
 load_dotenv()
+logging.basicConfig(level=logging.INFO)
 
 app = FastAPI(title="Fischer Labs Backend API", version="1.0.0")
 
@@ -122,7 +131,11 @@ def home():
 
 @app.get("/health")
 def health_check():
-    return {"status": "healthy", "database_connected": supabase is not None}
+    return {
+        "status": "healthy",
+        "database_connected": supabase is not None,
+        "email_provider": get_active_provider(),
+    }
 
 
 @app.get("/api/app-status")
@@ -137,11 +150,12 @@ def get_app_status():
 
 
 @app.post("/api/waitlist")
-def join_waitlist(user: WaitlistUser):
+def join_waitlist(user: WaitlistUser, background_tasks: BackgroundTasks):
     if not supabase:
         raise HTTPException(status_code=503, detail="Database not configured yet.")
     try:
         supabase.table("waitlist").insert({"email": user.email}).execute()
+        background_tasks.add_task(send_waitlist_welcome_email, user.email)
         return {
             "success": True,
             "message": "You have been added to the Fischer Labs early access list!",
@@ -154,7 +168,7 @@ def join_waitlist(user: WaitlistUser):
 
 
 @app.post("/api/contact")
-def submit_contact(data: ContactMessage):
+def submit_contact(data: ContactMessage, background_tasks: BackgroundTasks):
     if not supabase:
         raise HTTPException(status_code=503, detail="Database not configured yet.")
     try:
@@ -163,6 +177,12 @@ def submit_contact(data: ContactMessage):
             "email": data.email,
             "message": data.message,
         }).execute()
+        background_tasks.add_task(
+            send_contact_confirmation_email, data.name, data.email, data.message
+        )
+        background_tasks.add_task(
+            send_admin_contact_alert, data.name, data.email, data.message
+        )
         return {
             "success": True,
             "message": f"Thank you {data.name}, our team has received your message.",
