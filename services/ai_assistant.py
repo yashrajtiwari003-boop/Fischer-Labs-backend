@@ -21,7 +21,8 @@ from services.knowledge_base import SYSTEM_INSTRUCTION
 logger = logging.getLogger("fischer_labs.ai")
 
 DEFAULT_MODEL = "gemini-helium"
-MAX_OUTPUT_TOKENS = 500
+DEFAULT_THINKING_LEVEL = "minimal"
+MAX_OUTPUT_TOKENS = 1200
 MAX_HISTORY_TURNS = 4
 MAX_HISTORY_CHARS = 600
 
@@ -129,6 +130,22 @@ def build_contents(message: str, history: list[dict]) -> list[types.Content]:
     return contents
 
 
+def _build_config(include_thinking: bool = True) -> types.GenerateContentConfig:
+    kwargs: dict = {
+        "system_instruction": SYSTEM_INSTRUCTION,
+        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "temperature": 0.4,
+    }
+    if include_thinking:
+        level = (os.getenv("GEMINI_THINKING_LEVEL") or DEFAULT_THINKING_LEVEL).strip().upper()
+        thinking_cls = getattr(types, "ThinkingConfig", None)
+        if thinking_cls is not None and level in ("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"):
+            level_enum = getattr(types, "ThinkingLevel", None)
+            resolved = getattr(level_enum, level, level) if level_enum is not None else level
+            kwargs["thinking_config"] = thinking_cls(thinking_level=resolved)
+    return types.GenerateContentConfig(**kwargs)
+
+
 def stream_ask_sse(message: str, history: list[dict]) -> Iterator[str]:
     """Stream SSE events: `token`, `done`, or `error`."""
     if not is_ai_configured():
@@ -145,25 +162,37 @@ def stream_ask_sse(message: str, history: list[dict]) -> Iterator[str]:
 
     model_name = get_model_name()
     contents = build_contents(message, history)
-    config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_INSTRUCTION,
-        max_output_tokens=MAX_OUTPUT_TOKENS,
-        temperature=0.4,
-    )
+    config = _build_config(include_thinking=True)
 
     chunks_out: list[str] = []
     try:
         client = _get_client()
-        response_stream = client.models.generate_content_stream(
-            model=model_name,
-            contents=contents,
-            config=config,
-        )
-        for chunk in response_stream:
-            text = getattr(chunk, "text", None)
-            if text:
-                chunks_out.append(text)
-                yield _sse("token", {"text": text})
+        try:
+            response_stream = client.models.generate_content_stream(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+            for chunk in response_stream:
+                text = getattr(chunk, "text", None)
+                if text:
+                    chunks_out.append(text)
+                    yield _sse("token", {"text": text})
+        except Exception as cfg_exc:
+            if not chunks_out and "thinking" in str(cfg_exc).lower():
+                logger.warning("Retrying without thinking_config for model=%s: %s", model_name, cfg_exc)
+                fallback_stream = client.models.generate_content_stream(
+                    model=model_name,
+                    contents=contents,
+                    config=_build_config(include_thinking=False),
+                )
+                for chunk in fallback_stream:
+                    text = getattr(chunk, "text", None)
+                    if text:
+                        chunks_out.append(text)
+                        yield _sse("token", {"text": text})
+            else:
+                raise
 
         full_text = "".join(chunks_out)
         if not full_text.strip():
