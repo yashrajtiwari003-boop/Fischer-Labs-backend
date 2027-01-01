@@ -3,8 +3,9 @@ import os
 from typing import Optional
 from dotenv import load_dotenv
 from email_validator import EmailNotValidError, validate_email
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, field_validator
 from supabase import Client, create_client
 
@@ -13,6 +14,14 @@ from mailer import (
     send_admin_contact_alert,
     send_contact_confirmation_email,
     send_waitlist_welcome_email,
+)
+from services.ai_assistant import (
+    MAX_HISTORY_CHARS,
+    MAX_HISTORY_TURNS,
+    check_rate_limit,
+    get_model_name,
+    is_ai_configured,
+    stream_ask_sse,
 )
 
 load_dotenv()
@@ -124,6 +133,61 @@ class ContactMessage(BaseModel):
         return cleaned
 
 
+class AskRequest(BaseModel):
+    message: str
+    history: list[dict] = []
+
+    @field_validator("message", mode="before")
+    @classmethod
+    def validate_ask_message(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Question must be a text string.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Please enter a question.")
+        if len(cleaned) > 400:
+            raise ValueError("Please keep your question under 400 characters.")
+        return cleaned
+
+    @field_validator("history", mode="before")
+    @classmethod
+    def validate_ask_history(cls, value):
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("History must be a list of messages.")
+        cleaned_history = []
+        for item in value[-(MAX_HISTORY_TURNS * 2):]:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role", "")).strip().lower()
+            if role not in ("user", "assistant"):
+                continue
+            raw_text = item.get("text")
+            if raw_text is None:
+                raw_text = item.get("content")
+            if not isinstance(raw_text, str):
+                continue
+            text = raw_text.strip()
+            if not text:
+                continue
+            if len(text) > MAX_HISTORY_CHARS:
+                text = text[:MAX_HISTORY_CHARS]
+            cleaned_history.append({"role": role, "text": text})
+        return cleaned_history
+
+
+def get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
 @app.get("/")
 def home():
     return {"status": "online", "company": "Fischer Labs"}
@@ -135,7 +199,27 @@ def health_check():
         "status": "healthy",
         "database_connected": supabase is not None,
         "email_provider": get_active_provider(),
+        "ai_configured": is_ai_configured(),
+        "ai_model": get_model_name(),
     }
+
+
+@app.post("/api/ask")
+def ask_fischer_labs(payload: AskRequest, request: Request):
+    client_ip = get_client_ip(request)
+    allowed, rate_msg = check_rate_limit(client_ip)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=rate_msg)
+
+    return StreamingResponse(
+        stream_ask_sse(payload.message, payload.history),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 @app.get("/api/app-status")
