@@ -21,6 +21,7 @@ from services.knowledge_base import SYSTEM_INSTRUCTION
 logger = logging.getLogger("fischer_labs.ai")
 
 DEFAULT_MODEL = "gemini-helium"
+DEFAULT_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-4-hydrogen")
 DEFAULT_THINKING_LEVEL = "minimal"
 MAX_OUTPUT_TOKENS = 1200
 MAX_HISTORY_TURNS = 4
@@ -51,6 +52,20 @@ _WAITLIST_INTENT_RE = re.compile(
 
 def get_model_name() -> str:
     return (os.getenv("GEMINI_MODEL") or DEFAULT_MODEL).strip() or DEFAULT_MODEL
+
+
+def get_model_chain() -> list[str]:
+    primary = get_model_name()
+    raw_fallbacks = os.getenv("GEMINI_FALLBACK_MODELS", "")
+    if raw_fallbacks.strip():
+        fallbacks = [m.strip() for m in raw_fallbacks.split(",") if m.strip()]
+    else:
+        fallbacks = list(DEFAULT_FALLBACK_MODELS)
+    chain = [primary]
+    for model in fallbacks:
+        if model and model not in chain:
+            chain.append(model)
+    return chain
 
 
 def is_ai_configured() -> bool:
@@ -146,8 +161,26 @@ def _build_config(include_thinking: bool = True) -> types.GenerateContentConfig:
     return types.GenerateContentConfig(**kwargs)
 
 
+def _stream_single_model(
+    client: genai.Client,
+    model_name: str,
+    contents: list[types.Content],
+    include_thinking: bool,
+) -> Iterator[str]:
+    config = _build_config(include_thinking=include_thinking)
+    response_stream = client.models.generate_content_stream(
+        model=model_name,
+        contents=contents,
+        config=config,
+    )
+    for chunk in response_stream:
+        text = getattr(chunk, "text", None)
+        if text:
+            yield text
+
+
 def stream_ask_sse(message: str, history: list[dict]) -> Iterator[str]:
-    """Stream SSE events: `token`, `done`, or `error`."""
+    """Stream SSE events: `token`, `done`, or `error`, with model fallback."""
     if not is_ai_configured():
         yield _sse(
             "error",
@@ -160,57 +193,64 @@ def stream_ask_sse(message: str, history: list[dict]) -> Iterator[str]:
         )
         return
 
-    model_name = get_model_name()
+    model_chain = get_model_chain()
     contents = build_contents(message, history)
-    config = _build_config(include_thinking=True)
 
-    chunks_out: list[str] = []
     try:
         client = _get_client()
-        try:
-            response_stream = client.models.generate_content_stream(
-                model=model_name,
-                contents=contents,
-                config=config,
-            )
-            for chunk in response_stream:
-                text = getattr(chunk, "text", None)
-                if text:
+    except Exception as exc:
+        logger.error("Gemini client init error: %s", exc)
+        yield _sse(
+            "error",
+            {"message": "Sorry, I couldn't initialize our AI guide just now. Please try again shortly."},
+        )
+        return
+
+    last_exc: Exception | None = None
+    for candidate_model in model_chain:
+        chunks_out: list[str] = []
+        # Try with minimal thinking_config first, then without if the model rejects it.
+        for include_thinking in (True, False):
+            try:
+                for text in _stream_single_model(client, candidate_model, contents, include_thinking):
                     chunks_out.append(text)
                     yield _sse("token", {"text": text})
-        except Exception as cfg_exc:
-            if not chunks_out and "thinking" in str(cfg_exc).lower():
-                logger.warning("Retrying without thinking_config for model=%s: %s", model_name, cfg_exc)
-                fallback_stream = client.models.generate_content_stream(
-                    model=model_name,
-                    contents=contents,
-                    config=_build_config(include_thinking=False),
+                if chunks_out:
+                    full_text = "".join(chunks_out)
+                    yield _sse(
+                        "done",
+                        {"show_waitlist_cta": should_show_waitlist_cta(message, full_text)},
+                    )
+                    return
+                logger.warning("Gemini model=%s (thinking=%s) returned empty output", candidate_model, include_thinking)
+                # Empty output is often thinking-budget exhaustion; try next model without retrying same empty mode
+                break
+            except Exception as exc:
+                last_exc = exc
+                err_lower = str(exc).lower()
+                logger.warning(
+                    "Gemini model=%s (thinking=%s) failed (%s): %s",
+                    candidate_model,
+                    include_thinking,
+                    type(exc).__name__,
+                    exc,
                 )
-                for chunk in fallback_stream:
-                    text = getattr(chunk, "text", None)
-                    if text:
-                        chunks_out.append(text)
-                        yield _sse("token", {"text": text})
-            else:
-                raise
+                # If we already streamed partial tokens to the user, don't splice a second model mid-sentence.
+                if chunks_out:
+                    yield _sse(
+                        "error",
+                        {"message": "The response was interrupted. Please ask again in a moment."},
+                    )
+                    return
+                # Retry same model without thinking_config only if the config parameter itself looks rejected.
+                if include_thinking and any(k in err_lower for k in ("thinking", "invalid_argument", "unsupported", "unknown field")):
+                    continue
+                # Otherwise move on to the next fallback model immediately.
+                break
 
-        full_text = "".join(chunks_out)
-        if not full_text.strip():
-            yield _sse(
-                "error",
-                {"message": "I couldn't generate a response just now. Please try rephrasing your question."},
-            )
-            return
-
-        yield _sse(
-            "done",
-            {"show_waitlist_cta": should_show_waitlist_cta(message, full_text)},
-        )
-    except Exception as exc:
-        logger.error("Gemini streaming error (model=%s): %s", model_name, exc)
-        err_text = str(exc).lower()
-        if "quota" in err_text or "429" in err_text or "resource_exhausted" in err_text:
-            user_msg = "Our AI guide is busy right now due to high traffic. Please try again in a few seconds."
-        else:
-            user_msg = "Sorry, I couldn't reach our AI guide just now. Please try again in a moment."
-        yield _sse("error", {"message": user_msg})
+    err_text = str(last_exc).lower() if last_exc else ""
+    if any(k in err_text for k in ("quota", "429", "503", "resource_exhausted", "unavailable", "overloaded", "high demand")):
+        user_msg = "Our AI guide is busy right now due to high traffic. Please try again in a few seconds."
+    else:
+        user_msg = "Sorry, I couldn't reach our AI guide just now. Please try again in a moment."
+    yield _sse("error", {"message": user_msg})
